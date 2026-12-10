@@ -1,0 +1,299 @@
+#include "gguf.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include <string>
+#include <stdio.h>
+#include <vector>
+#include <time.h>
+#include <memory>
+
+#define MiB(s) ((s) << 20)
+
+#define i64 int64_t
+#define u32 uint32_t
+#define u8  uint8_t
+
+struct file_closer { void operator()(FILE* f){if(f) fclose(f); }};
+using file_ptr = std::unique_ptr<FILE, file_closer>;
+
+struct model_hparams{    
+    u32 n_block;    // number of transformer layers / decode blocks (16)
+    u32 n_ctx;      // max context size
+    u32 n_hidden;   // token embedding length (2048)
+    u32 n_ff;       // intermediate size 2048 -> 8192 -> 2048
+    u32 n_head;     // number of heads for 'q' (32)
+    u32 n_head_kv;  // number of heads for 'k' and 'v' (8)
+    u32 head_dim;   // n_hidden / n_head (64) dimension for each attention head [head_dim, n_head, n_tokens]
+    u32 n_vocab;    // vocab size
+    
+    // y = x / sqrt(mean(x^2) + eps) * y
+    // it is the eps in equation above.
+    float rms_norm_eps;     // Prevents very high number or 0 division by normalizing vectors
+    float rope_freq_base;   // rotation speed for Q and K vectors
+    
+};
+
+struct model_layers{
+    ggml_tensor* attn_norm  = nullptr; // attn_norm
+    ggml_tensor* wq         = nullptr; // attn_q
+    ggml_tensor* wk         = nullptr; // attn_k
+    ggml_tensor* wv         = nullptr; // attn_v
+    ggml_tensor* wo         = nullptr; // attn_output
+
+    ggml_tensor* ffn_norm   = nullptr;
+    ggml_tensor* ffn_gate   = nullptr; 
+    ggml_tensor* ffn_up     = nullptr;
+    ggml_tensor* ffn_down   = nullptr;
+
+};
+
+struct model{
+    model_hparams hparams{};
+    ggml_tensor* token_embd = nullptr;
+    ggml_tensor* rope_freq  = nullptr;
+    ggml_tensor* out_norm   = nullptr;
+    ggml_tensor* lm_head    = nullptr;
+
+    std::vector<model_layers> layers;
+};
+
+i64 get_kv_id(gguf_context* g, const char* key){
+    i64 id = gguf_find_key(g, key);
+    if(id < 0){
+        fprintf(stderr, "%s -- gguf key not found for %s\n", __func__, key);
+        exit(1);
+    }
+
+    return id;
+}
+
+u32 get_kv_u32(gguf_context* g, const char* key){
+    return gguf_get_val_u32(g, get_kv_id(g, key));
+}
+
+float get_kv_f32(gguf_context* g, const char* key){
+    return gguf_get_val_f32(g, get_kv_id(g, key));
+}
+
+model_hparams read_model(gguf_context* g, ggml_context* ctx){
+    if(!g){ return model_hparams{}; }
+    
+    std::string architecture = gguf_get_val_str(g, get_kv_id(g, "general.architecture")); 
+    
+    char key[128];
+    auto make_key = [&](const char* suffix) -> const char* {
+        snprintf(key, sizeof(key), "%s.%s", architecture.c_str(), suffix);
+        return key;
+    };
+    
+    model_hparams mh{};
+    mh.n_block      = get_kv_u32(g, make_key("block_count"));
+    mh.n_ctx        = get_kv_u32(g, make_key("context_length"));
+    mh.n_hidden     = get_kv_u32(g, make_key("embedding_length"));
+    mh.n_ff         = get_kv_u32(g, make_key("feed_forward_length"));
+    mh.n_head       = get_kv_u32(g, make_key("attention.head_count"));
+    mh.n_head_kv    = get_kv_u32(g, make_key("attention.head_count_kv"));
+    mh.n_vocab      = ggml_get_tensor(ctx,"token_embd.weight")->ne[1];
+    mh.head_dim     = mh.n_hidden / mh.n_head;
+    
+    mh.rms_norm_eps     = get_kv_f32(g, make_key("attention.layer_norm_rms_epsilon"));
+    mh.rope_freq_base   = get_kv_f32(g, make_key("rope.freq_base"));
+
+    return mh;
+}
+
+
+ggml_tensor* get_tensor(ggml_context* ctx, const char* tname){
+    ggml_tensor* t = ggml_get_tensor(ctx, tname);
+    if(!t){
+        fprintf(stderr, "%s -- Tensor not found for name: %s\n", __func__, tname);
+        exit(1);
+    }
+
+    return t;
+}
+
+void expect_shape(ggml_tensor* t, i64 ne0, i64 ne1 = 1){
+    if(t->ne[0] != ne0 || t->ne[1] != ne1){
+        fprintf(stderr, "%s -- bad shape for %s: got [%lld, %lld], expected: [%lld, %lld]",
+        __func__, t->name, (long long) ne0, (long long) ne1, (long long) t->ne[0], (long long) t->ne[1]);
+        exit(1);
+    }
+} 
+
+model bind_tensors(ggml_context* ctx, model_hparams* hparams){
+
+    model m{};
+    m.hparams       = *hparams;
+    m.token_embd    = get_tensor(ctx, "token_embd.weight");
+    m.out_norm      = get_tensor(ctx, "output_norm.weight");
+    m.rope_freq     = ggml_get_tensor(ctx, "rope_freqs.weight");
+    m.lm_head       = ggml_get_tensor(ctx, "output.weight");
+
+    expect_shape(m.token_embd, hparams->n_hidden, hparams->n_vocab);
+    expect_shape(m.out_norm,   hparams->n_hidden);
+
+    if(!m.lm_head){
+        m.lm_head = m.token_embd;
+    }
+
+    // get ne[1] of Q, K, V for validation
+    i64 n_q = hparams->n_head * hparams->head_dim;
+    i64 n_kv = hparams->n_head_kv * hparams->head_dim;
+    
+    char tensor_name[128];
+    auto k = [&](const char* name, long long i){
+        snprintf(tensor_name, sizeof(tensor_name), "blk.%lld.%s.weight", i, name);
+        return tensor_name;
+    };
+        
+    m.layers.resize(hparams->n_block);
+    for(long long i = 0; i < hparams->n_block; i++){
+        model_layers& ml = m.layers[i];
+
+        ml.attn_norm    = get_tensor(ctx, k("attn_norm", i));
+        ml.wq           = get_tensor(ctx, k("attn_q", i));
+        ml.wk           = get_tensor(ctx, k("attn_k", i));
+        ml.wv           = get_tensor(ctx, k("attn_v", i));
+        ml.wo           = get_tensor(ctx, k("attn_output", i));
+        ml.ffn_norm     = get_tensor(ctx, k("ffn_norm", i));
+        ml.ffn_gate     = get_tensor(ctx, k("ffn_gate", i));
+        ml.ffn_up       = get_tensor(ctx, k("ffn_up", i));
+        ml.ffn_down     = get_tensor(ctx, k("ffn_down", i));
+
+        expect_shape(ml.attn_norm, hparams->n_hidden);
+        expect_shape(ml.wq,        hparams->n_hidden, n_q);
+        expect_shape(ml.wk,        hparams->n_hidden, n_kv);
+        expect_shape(ml.wv,        hparams->n_hidden, n_kv);
+        expect_shape(ml.wo,        n_q, hparams->n_hidden);
+        expect_shape(ml.ffn_norm,  hparams->n_hidden);
+        expect_shape(ml.ffn_gate,  hparams->n_hidden, hparams->n_ff);
+        expect_shape(ml.ffn_up,    hparams->n_hidden, hparams->n_ff);
+        expect_shape(ml.ffn_down,  hparams->n_ff,     hparams->n_hidden);
+
+    }
+
+    return m;
+}
+
+bool load_weights(gguf_context* gtx, ggml_context* ctx, const char* fname){
+    file_ptr f(fopen(fname, "rb"));
+    if(!f){
+        fprintf(stderr, "%s -- File not found for fname: %s\n", __func__, fname);
+        return false;
+    }
+
+    i64 n_tensors = gguf_get_n_tensors(gtx);
+    i64 data_offset = gguf_get_data_offset(gtx);
+
+    size_t max_bytes = 0;
+    for (i64 i = 0; i < n_tensors; i++) {
+        const char* name = gguf_get_tensor_name(gtx, i);
+        ggml_tensor* t = ggml_get_tensor(ctx, name);
+        size_t sz = ggml_nbytes(t);
+        
+        if (sz > max_bytes){ 
+            max_bytes = sz; 
+        }
+    }
+
+    std::unique_ptr<u8> read_buf(new u8[max_bytes]);
+
+    for(i64 i = 0; i < n_tensors; i++){
+        const char* name = gguf_get_tensor_name(gtx, i);
+        ggml_tensor* t = ggml_get_tensor(ctx, name);
+        i64 file_pos = data_offset + gguf_get_tensor_offset(gtx, i);
+
+        if(fseek(f.get(), (long) file_pos, SEEK_SET) != 0){
+            fprintf(stderr, "%s -- fseek failed for %s\n", __func__, name);
+            return false;
+        }
+
+        size_t n_bytes = ggml_nbytes(t);
+        if(fread(read_buf.get(), 1, n_bytes, f.get()) !=n_bytes){
+            fprintf(stderr, "%s -- fread failed for %s\n", __func__, name);
+            return false;
+        }
+
+        ggml_backend_tensor_set(t,  read_buf.get(), 0, n_bytes);
+    }
+
+    return true;
+}
+
+void print_kv(gguf_context* g){
+    i64 n_kv = gguf_get_n_kv(g);
+    for(i64 i = 0; i  < n_kv; i++){
+        const char* kv_type = gguf_type_name(gguf_get_kv_type(g, i));
+        printf("%s type: %s\n", gguf_get_key(g, i), kv_type);
+        
+    }
+}
+
+void print_tensors(gguf_context* g, ggml_context* ctx){
+    if(!g || !ctx){ return; }
+
+    i64 n_tensors = gguf_get_n_tensors(g);
+    for(i64 i = 0; i < n_tensors; i++){
+        ggml_tensor* t = ggml_get_tensor(ctx, gguf_get_tensor_name(g, i));
+        printf("%-32s %s [%lld, %lld] %zu\n",
+        t->name, ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1], ggml_nbytes(t) / MiB(1));
+    }
+}
+
+
+// TO DO: implement forward pass without kv cahce
+// Forward Pass: It is the process of creating new text by learned weights
+
+
+
+int main(){
+    const char* model_path = "/home/bugra/Desktop/models/Llama-3.2-1B-Instruct.F32.gguf";
+
+    ggml_context* ctx = nullptr;
+
+    gguf_init_params gparams = {
+        .no_alloc = true,
+        .ctx = &ctx
+    };
+
+    gguf_context* g = gguf_init_from_file(model_path, gparams);
+
+    if(!g){
+        fprintf(stderr, "gguf context init failed\n");
+        return 1;
+    }
+
+    clock_t start_t, end_t;
+
+    printf("Reading hparams..\n");
+    start_t = clock();
+    model_hparams hparams = read_model(g, ctx);
+    end_t   = clock(); 
+    printf("end of hparams %.6f\n", (double) (end_t - start_t) / CLOCKS_PER_SEC);
+
+    // Create backend and alloc tensors for laoding weights
+    ggml_backend* be = ggml_backend_cpu_init();
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+
+    print_tensors(g, ctx);
+
+    printf("Loading weigths..\n");
+    start_t = clock();
+    load_weights(g, ctx, model_path);
+    end_t   = clock(); 
+    printf("Weight loading is finished:  %.6f\n", (double) (end_t - start_t) / CLOCKS_PER_SEC);
+
+    printf("Bind Tensors..\n");
+    start_t = clock();
+    model m = bind_tensors(ctx, &hparams);
+    end_t   = clock(); 
+    printf("end of binding:  %.6f\n", (double) (end_t - start_t) / CLOCKS_PER_SEC);
+
+    ggml_backend_buffer_free(buf);
+    gguf_free(g);
+    ggml_free(ctx);
+    ggml_backend_free(be);
+    return 0;
+}
