@@ -5,12 +5,18 @@
 #include <string>
 #include <stdio.h>
 #include <vector>
+#include <utility>
 #include <time.h>
+#include <chrono>
 #include <memory>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
 
 #define MiB(s) ((s) << 20)
 
 #define i64 int64_t
+#define i32 int32_t
 #define u32 uint32_t
 #define u8  uint8_t
 
@@ -24,12 +30,12 @@ struct model_hparams{
     u32 n_ff;       // intermediate size 2048 -> 8192 -> 2048
     u32 n_head;     // number of heads for 'q' (32)
     u32 n_head_kv;  // number of heads for 'k' and 'v' (8)
-    u32 head_dim;   // n_hidden / n_head (64) dimension for each attention head [head_dim, n_head, n_tokens]
+    u32 head_dim;   // n_hidden / n_head (64) dimension for each attention head. [head_dim, n_head, n_tokens]
     u32 n_vocab;    // vocab size
     
     // y = x / sqrt(mean(x^2) + eps) * y
     // it is the eps in equation above.
-    float rms_norm_eps;     // Prevents very high number or 0 division by normalizing vectors
+    float rms_norm_eps;     // rms norm prevents very high number or 0 division by normalizing vectors
     float rope_freq_base;   // rotation speed for Q and K vectors
     
 };
@@ -117,7 +123,7 @@ ggml_tensor* get_tensor(ggml_context* ctx, const char* tname){
 void expect_shape(ggml_tensor* t, i64 ne0, i64 ne1 = 1){
     if(t->ne[0] != ne0 || t->ne[1] != ne1){
         fprintf(stderr, "%s -- bad shape for %s: got [%lld, %lld], expected: [%lld, %lld]",
-        __func__, t->name, (long long) ne0, (long long) ne1, (long long) t->ne[0], (long long) t->ne[1]);
+        __func__, t->name, (long long) t->ne[0], (long long) t->ne[1], (long long) ne0, (long long) ne1);
         exit(1);
     }
 } 
@@ -187,19 +193,6 @@ bool load_weights(gguf_context* gtx, ggml_context* ctx, const char* fname){
     i64 n_tensors = gguf_get_n_tensors(gtx);
     i64 data_offset = gguf_get_data_offset(gtx);
 
-    size_t max_bytes = 0;
-    for (i64 i = 0; i < n_tensors; i++) {
-        const char* name = gguf_get_tensor_name(gtx, i);
-        ggml_tensor* t = ggml_get_tensor(ctx, name);
-        size_t sz = ggml_nbytes(t);
-        
-        if (sz > max_bytes){ 
-            max_bytes = sz; 
-        }
-    }
-
-    std::unique_ptr<u8> read_buf(new u8[max_bytes]);
-
     for(i64 i = 0; i < n_tensors; i++){
         const char* name = gguf_get_tensor_name(gtx, i);
         ggml_tensor* t = ggml_get_tensor(ctx, name);
@@ -211,12 +204,15 @@ bool load_weights(gguf_context* gtx, ggml_context* ctx, const char* fname){
         }
 
         size_t n_bytes = ggml_nbytes(t);
-        if(fread(read_buf.get(), 1, n_bytes, f.get()) !=n_bytes){
+        if(fread(t->data, 1, n_bytes, f.get()) !=n_bytes){
             fprintf(stderr, "%s -- fread failed for %s\n", __func__, name);
             return false;
         }
 
-        ggml_backend_tensor_set(t,  read_buf.get(), 0, n_bytes);
+        if(!t || !t->data){
+            return false;
+        }
+
     }
 
     return true;
@@ -242,10 +238,165 @@ void print_tensors(gguf_context* g, ggml_context* ctx){
     }
 }
 
+// write tensor to compare with reference
+void dump_tensor(ggml_tensor* t, const std::string& fname){
+    size_t n_bytes = ggml_nbytes(t);
+    std::vector<u8> data(n_bytes);
+    ggml_backend_tensor_get(t, data.data(), 0, n_bytes);
+
+    file_ptr f(fopen(("dump/" + fname).c_str(), "wb"));
+    if(!f){
+        fprintf(stderr, "%s -- cannot open %s\n", __func__, fname.c_str());
+        return;
+    }
+    fwrite(data.data(), 1, n_bytes, f.get());
+}
+
+// compute context
+ggml_context* create_compute_ctx(){
+    ggml_init_params p = {
+        .mem_size = MiB(16),
+        .mem_buffer = nullptr,
+        .no_alloc = true
+    };
+    
+    return ggml_init(p);
+}
+
+ggml_tensor* embedding_lookup(ggml_context* ctx, ggml_tensor* tokens, model* m){
+    
+    // embedding lookup
+    // params --> ctx, embds, tokens
+    // wei_addr + token_id * n_hidden * size
+    // base_addr + token_id * wei->nb[1]
+    // this only defines computation, so x is still empty
+    ggml_tensor* x = ggml_get_rows(
+        ctx,
+        m->token_embd,
+        tokens
+    );
+    
+    ggml_set_name(x, "input_embds");
+    
+    return x;
+}
+
+ggml_tensor* rms_norm(ggml_context* ctx, ggml_tensor* t, ggml_tensor* gamma, float eps){
+    
+    ggml_tensor* norm = ggml_rms_norm(ctx, t, eps);
+    
+    return ggml_mul(ctx, norm, gamma);
+}
 
 // TO DO: implement forward pass without kv cahce
 // Forward Pass: It is the process of creating new text by learned weights
+void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<i32>& token_ids){
 
+    ggml_tensor* tokens = ggml_new_tensor_1d(
+            compute_ctx, 
+            GGML_TYPE_I32,
+            token_ids.size()
+        );
+
+    // get embeddings
+    ggml_tensor* x = embedding_lookup(compute_ctx, tokens, &m);
+        
+    // first attn layer: attn_norm.wei
+    model_layers& l1 = m.layers[0];
+
+    // normalize
+    ggml_tensor* x_norm = rms_norm(compute_ctx, x, l1.attn_norm, m.hparams.rms_norm_eps); 
+
+    // create compute graph
+    ggml_cgraph* cg = ggml_new_graph(compute_ctx);
+    ggml_build_forward_expand(cg, x_norm);
+
+    // alocate memory for tensor
+    ggml_backend_buffer_t compute_buf = ggml_backend_alloc_ctx_tensors(compute_ctx, be);
+
+    if(!compute_buf){
+        fprintf(stderr, "%s -- compute alloc failed", __func__);
+        return;
+    }
+
+    // set tensors
+    ggml_backend_tensor_set(
+        tokens,
+        token_ids.data(),
+        0,
+        token_ids.size() * sizeof(i32)
+    );
+
+    // execute graph
+    ggml_status status = ggml_backend_graph_compute(be, cg);
+
+    if(status != GGML_STATUS_SUCCESS){
+        fprintf(stderr, "%s -- computation failed", __func__);
+        ggml_backend_buffer_free(compute_buf);
+        return;
+    }
+    
+    // write results
+    dump_tensor(x, "embed.bin");
+    dump_tensor(x_norm, "l0_attn_norm.bin");
+    
+    ggml_backend_buffer_free(compute_buf);
+}
+
+// partial read for multithreading
+bool pread_exact(int fd, void* buffer, size_t n_bytes, off_t file_pos){
+    size_t total_read = 0;
+    auto* dst = static_cast<u8*>(buffer);
+
+    while(total_read < n_bytes){
+        ssize_t n = pread(
+            fd,
+            dst + total_read,     // buffer
+            n_bytes - total_read, // size_t
+            file_pos + total_read // off_t
+        );
+
+        if(n < 0){
+            // if interrupted try again
+            if(errno == EINTR) continue;
+
+            perror("pread");
+            return false;
+        }
+
+        if(n == 0){
+            fprintf(stderr, "Unexpected EOF\n");
+            return false;
+        }
+
+        total_read += static_cast<size_t>(n);
+    }
+    
+    return true;
+}
+
+// bechmark
+template<typename F, typename... Args>
+void cpu_and_elaped_time(F&& f, Args&&... args){
+
+    auto wall_start = std::chrono::steady_clock::now();
+    auto cpu_start = std::clock();
+    std::forward<F>(f)(std::forward<Args>(args)...);
+
+    auto wall_end = std::chrono::steady_clock::now();
+    auto cpu_end  = std::clock();
+
+    double cpu_time = static_cast<double>(cpu_end - cpu_start) / CLOCKS_PER_SEC;
+    double elapsed_time = std::chrono::duration<double>(
+        wall_end - wall_start
+    ).count();
+
+    double cpu_usage = (elapsed_time) > 0 ? (cpu_time / elapsed_time) * 100 : 0.0;
+
+    printf("Cpu time: %lf\n", cpu_time);
+    printf("Elapsed time: %lf\n", elapsed_time);
+    printf("Cpu usage %lf\n", cpu_usage);
+}
 
 
 int main(){
@@ -265,34 +416,31 @@ int main(){
         return 1;
     }
 
-    clock_t start_t, end_t;
-
+    // load model
     printf("Reading hparams..\n");
-    start_t = clock();
     model_hparams hparams = read_model(g, ctx);
-    end_t   = clock(); 
-    printf("end of hparams %.6f\n", (double) (end_t - start_t) / CLOCKS_PER_SEC);
 
     // Create backend and alloc tensors for laoding weights
     ggml_backend* be = ggml_backend_cpu_init();
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
 
-    print_tensors(g, ctx);
-
     printf("Loading weigths..\n");
-    start_t = clock();
-    load_weights(g, ctx, model_path);
-    end_t   = clock(); 
-    printf("Weight loading is finished:  %.6f\n", (double) (end_t - start_t) / CLOCKS_PER_SEC);
+    cpu_and_elaped_time(load_weights, g, ctx, model_path);
 
     printf("Bind Tensors..\n");
-    start_t = clock();
     model m = bind_tensors(ctx, &hparams);
-    end_t   = clock(); 
-    printf("end of binding:  %.6f\n", (double) (end_t - start_t) / CLOCKS_PER_SEC);
 
+
+    // transformer
+    ggml_context* compute_ctx = create_compute_ctx();
+    std::vector<i32> token_ids = {15, 42, 71};
+
+    forward(compute_ctx, m, be, token_ids);
+
+    // free memory 
     ggml_backend_buffer_free(buf);
     gguf_free(g);
+    ggml_free(compute_ctx);
     ggml_free(ctx);
     ggml_backend_free(be);
     return 0;
