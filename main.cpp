@@ -64,6 +64,7 @@ struct model{
     std::vector<model_layers> layers;
 };
 
+// utils
 i64 get_kv_id(gguf_context* g, const char* key){
     i64 id = gguf_find_key(g, key);
     if(id < 0){
@@ -82,6 +83,58 @@ float get_kv_f32(gguf_context* g, const char* key){
     return gguf_get_val_f32(g, get_kv_id(g, key));
 }
 
+ggml_tensor* get_tensor(ggml_context* ctx, const char* tname){
+    ggml_tensor* t = ggml_get_tensor(ctx, tname);
+    if(!t){
+        fprintf(stderr, "%s -- Tensor not found for name: %s\n", __func__, tname);
+        exit(1);
+    }
+
+    return t;
+}
+
+void expect_shape(ggml_tensor* t, i64 ne0, i64 ne1 = 1){
+    if(t->ne[0] != ne0 || t->ne[1] != ne1){
+        fprintf(stderr, "%s -- bad shape for %s: got [%lld, %lld], expected: [%lld, %lld]",
+        __func__, t->name, (long long) t->ne[0], (long long) t->ne[1], (long long) ne0, (long long) ne1);
+        exit(1);
+    }
+} 
+
+// partial read for multithreading
+bool pread_exact(int fd, void* buffer, size_t n_bytes, off_t file_pos){
+    size_t total_read = 0;
+    auto* dst = static_cast<u8*>(buffer);
+
+    while(total_read < n_bytes){
+        ssize_t n = pread(
+            fd,
+            dst + total_read,     // buffer
+            n_bytes - total_read, // size_t
+            file_pos + total_read // off_t
+        );
+
+        if(n < 0){
+            // if interrupted try again
+            if(errno == EINTR) continue;
+
+            perror("pread");
+            return false;
+        }
+
+        if(n == 0){
+            fprintf(stderr, "Unexpected EOF\n");
+            return false;
+        }
+
+        total_read += static_cast<size_t>(n);
+    }
+    
+    return true;
+}
+
+
+// model operations
 model_hparams read_model(gguf_context* g, ggml_context* ctx){
     if(!g){ return model_hparams{}; }
     
@@ -108,25 +161,6 @@ model_hparams read_model(gguf_context* g, ggml_context* ctx){
 
     return mh;
 }
-
-
-ggml_tensor* get_tensor(ggml_context* ctx, const char* tname){
-    ggml_tensor* t = ggml_get_tensor(ctx, tname);
-    if(!t){
-        fprintf(stderr, "%s -- Tensor not found for name: %s\n", __func__, tname);
-        exit(1);
-    }
-
-    return t;
-}
-
-void expect_shape(ggml_tensor* t, i64 ne0, i64 ne1 = 1){
-    if(t->ne[0] != ne0 || t->ne[1] != ne1){
-        fprintf(stderr, "%s -- bad shape for %s: got [%lld, %lld], expected: [%lld, %lld]",
-        __func__, t->name, (long long) t->ne[0], (long long) t->ne[1], (long long) ne0, (long long) ne1);
-        exit(1);
-    }
-} 
 
 model bind_tensors(ggml_context* ctx, model_hparams* hparams){
 
@@ -183,10 +217,12 @@ model bind_tensors(ggml_context* ctx, model_hparams* hparams){
     return m;
 }
 
+
 bool load_weights(gguf_context* gtx, ggml_context* ctx, const char* fname){
-    file_ptr f(fopen(fname, "rb"));
-    if(!f){
-        fprintf(stderr, "%s -- File not found for fname: %s\n", __func__, fname);
+    int fd = open(fname, O_RDONLY);
+
+    if(fd == -1){
+        perror("open");
         return false;
     }
 
@@ -196,25 +232,24 @@ bool load_weights(gguf_context* gtx, ggml_context* ctx, const char* fname){
     for(i64 i = 0; i < n_tensors; i++){
         const char* name = gguf_get_tensor_name(gtx, i);
         ggml_tensor* t = ggml_get_tensor(ctx, name);
-        i64 file_pos = data_offset + gguf_get_tensor_offset(gtx, i);
-
-        if(fseek(f.get(), (long) file_pos, SEEK_SET) != 0){
-            fprintf(stderr, "%s -- fseek failed for %s\n", __func__, name);
-            return false;
-        }
-
-        size_t n_bytes = ggml_nbytes(t);
-        if(fread(t->data, 1, n_bytes, f.get()) !=n_bytes){
-            fprintf(stderr, "%s -- fread failed for %s\n", __func__, name);
-            return false;
-        }
 
         if(!t || !t->data){
+            close(fd);
+            return false;
+        }
+
+        off_t file_pos = data_offset + gguf_get_tensor_offset(gtx, i);
+        size_t n_bytes = ggml_nbytes(t);
+
+        if(!pread_exact(fd, t->data, n_bytes, file_pos)){
+            fprintf(stderr, "%s -- pread failed for %s\n", __func__, name);
+            close(fd);
             return false;
         }
 
     }
 
+    close(fd);
     return true;
 }
 
@@ -343,45 +378,15 @@ void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<
     ggml_backend_buffer_free(compute_buf);
 }
 
-// partial read for multithreading
-bool pread_exact(int fd, void* buffer, size_t n_bytes, off_t file_pos){
-    size_t total_read = 0;
-    auto* dst = static_cast<u8*>(buffer);
-
-    while(total_read < n_bytes){
-        ssize_t n = pread(
-            fd,
-            dst + total_read,     // buffer
-            n_bytes - total_read, // size_t
-            file_pos + total_read // off_t
-        );
-
-        if(n < 0){
-            // if interrupted try again
-            if(errno == EINTR) continue;
-
-            perror("pread");
-            return false;
-        }
-
-        if(n == 0){
-            fprintf(stderr, "Unexpected EOF\n");
-            return false;
-        }
-
-        total_read += static_cast<size_t>(n);
-    }
-    
-    return true;
-}
 
 // bechmark
 template<typename F, typename... Args>
-void cpu_and_elaped_time(F&& f, Args&&... args){
+// retrun bool for now
+bool cpu_and_elaped_time(F&& f, Args&&... args){
 
     auto wall_start = std::chrono::steady_clock::now();
     auto cpu_start = std::clock();
-    std::forward<F>(f)(std::forward<Args>(args)...);
+    auto res = std::forward<F>(f)(std::forward<Args>(args)...);
 
     auto wall_end = std::chrono::steady_clock::now();
     auto cpu_end  = std::clock();
@@ -396,6 +401,8 @@ void cpu_and_elaped_time(F&& f, Args&&... args){
     printf("Cpu time: %lf\n", cpu_time);
     printf("Elapsed time: %lf\n", elapsed_time);
     printf("Cpu usage %lf\n", cpu_usage);
+
+    return res;
 }
 
 
@@ -425,7 +432,15 @@ int main(){
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
 
     printf("Loading weigths..\n");
-    cpu_and_elaped_time(load_weights, g, ctx, model_path);
+    if(!cpu_and_elaped_time(load_weights, g, ctx, model_path)){
+        fprintf(stderr, "Weight loading failed");
+
+        ggml_backend_buffer_free(buf);
+        gguf_free(g);
+        ggml_free(ctx);
+        ggml_backend_free(be);
+        exit(1);
+    }
 
     printf("Bind Tensors..\n");
     model m = bind_tensors(ctx, &hparams);
