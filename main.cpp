@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
+#include <thread>
+#include <atomic>
 
 #define MiB(s) ((s) << 20)
 
@@ -217,8 +219,9 @@ model bind_tensors(ggml_context* ctx, model_hparams* hparams){
     return m;
 }
 
+bool load_weights(gguf_context* gtx, ggml_context* ctx, const char* fname, i32 n_threads = 4){
+    if(n_threads <= 0) n_threads = 1;
 
-bool load_weights(gguf_context* gtx, ggml_context* ctx, const char* fname){
     int fd = open(fname, O_RDONLY);
 
     if(fd == -1){
@@ -229,28 +232,49 @@ bool load_weights(gguf_context* gtx, ggml_context* ctx, const char* fname){
     i64 n_tensors = gguf_get_n_tensors(gtx);
     i64 data_offset = gguf_get_data_offset(gtx);
 
-    for(i64 i = 0; i < n_tensors; i++){
-        const char* name = gguf_get_tensor_name(gtx, i);
-        ggml_tensor* t = ggml_get_tensor(ctx, name);
+    std::atomic<i64> next_tensor{0};
+    std::atomic<bool> failed{false};
 
-        if(!t || !t->data){
-            close(fd);
-            return false;
+    auto worker = [&](){
+        while (!failed.load()){
+            i64 tensor_id = next_tensor.fetch_add(1);
+            if(tensor_id >= n_tensors) break;
+            
+            const char* name = gguf_get_tensor_name(gtx, tensor_id);
+            ggml_tensor* t = ggml_get_tensor(ctx, name);
+
+            if(!t || !t->data){
+                failed.store(true);
+                break;
+            }
+
+            off_t file_pos = data_offset + gguf_get_tensor_offset(gtx, tensor_id);
+            size_t n_bytes = ggml_nbytes(t);
+
+            if(!pread_exact(fd, t->data, n_bytes, file_pos)){
+                fprintf(stderr, "%s -- pread failed for %s\n", __func__, name);
+                failed.store(true);
+                break;
+            }
+        }
+        
+    };
+
+    {
+        std::vector<std::thread> workers;
+        for(i32 i = 0; i < n_threads; i++){
+            workers.emplace_back(worker);
         }
 
-        off_t file_pos = data_offset + gguf_get_tensor_offset(gtx, i);
-        size_t n_bytes = ggml_nbytes(t);
+        worker();
 
-        if(!pread_exact(fd, t->data, n_bytes, file_pos)){
-            fprintf(stderr, "%s -- pread failed for %s\n", __func__, name);
-            close(fd);
-            return false;
+        for(i32 i = 0; i < n_threads; i++){
+            workers[i].join();
         }
-
     }
 
     close(fd);
-    return true;
+    return !failed.load();
 }
 
 void print_kv(gguf_context* g){
@@ -432,7 +456,7 @@ int main(){
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
 
     printf("Loading weigths..\n");
-    if(!cpu_and_elaped_time(load_weights, g, ctx, model_path)){
+    if(!cpu_and_elaped_time(load_weights, g, ctx, model_path, 4)){
         fprintf(stderr, "Weight loading failed");
 
         ggml_backend_buffer_free(buf);
