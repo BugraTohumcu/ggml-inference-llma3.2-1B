@@ -34,6 +34,7 @@ struct model_hparams{
     u32 n_head_kv;  // number of heads for 'k' and 'v' (8)
     u32 head_dim;   // n_hidden / n_head (64) dimension for each attention head. [head_dim, n_head, n_tokens]
     u32 n_vocab;    // vocab size
+    u32 rope_dim;   // rope_dimension_count
     
     // y = x / sqrt(mean(x^2) + eps) * y
     // it is the eps in equation above.
@@ -155,6 +156,7 @@ model_hparams read_model(gguf_context* g, ggml_context* ctx){
     mh.n_ff         = get_kv_u32(g, make_key("feed_forward_length"));
     mh.n_head       = get_kv_u32(g, make_key("attention.head_count"));
     mh.n_head_kv    = get_kv_u32(g, make_key("attention.head_count_kv"));
+    mh.rope_dim     = get_kv_u32(g, make_key("rope.dimension_count"));
     mh.n_vocab      = ggml_get_tensor(ctx,"token_embd.weight")->ne[1];
     mh.head_dim     = mh.n_hidden / mh.n_head;
     
@@ -347,8 +349,32 @@ ggml_tensor* rms_norm(ggml_context* ctx, ggml_tensor* t, ggml_tensor* gamma, flo
     return ggml_mul(ctx, norm, gamma);
 }
 
+// RoPE
+ggml_tensor* apply_rope(ggml_context* ctx, ggml_tensor* x, ggml_tensor* pos, const model& m){
+
+    constexpr int original_ctx = 8192;
+
+    return ggml_rope_ext(
+        ctx,
+        x,
+        pos,
+        m.rope_freq,
+        m.hparams.rope_dim,
+        0, // Normal mode [x[2*i], x[2*i+1]]
+        original_ctx,
+        m.hparams.rope_freq_base,
+        // YaRN related llama 3.2 1b does not uses yarn
+        1.0f,   
+        0.0f,
+        1.0f,
+        0.0f,
+        0.0f
+    );
+
+}
+
 // TO DO: implement forward pass without kv cahce
-// Forward Pass: It is the process of creating new text by learned weights
+// Forward Pass: compute outpus logits form learned weights
 void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<i32>& token_ids){
 
     ggml_tensor* tokens = ggml_new_tensor_1d(
@@ -363,12 +389,67 @@ void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<
     // first attn layer: attn_norm.wei
     model_layers& l1 = m.layers[0];
 
-    // normalize
+    // first normalization
     ggml_tensor* x_norm = rms_norm(compute_ctx, x, l1.attn_norm, m.hparams.rms_norm_eps); 
+
+    // Q, K, V projection
+    ggml_tensor* q = ggml_mul_mat(compute_ctx, l1.wq, x_norm);
+    ggml_tensor* k = ggml_mul_mat(compute_ctx, l1.wk, x_norm);
+    ggml_tensor* v = ggml_mul_mat(compute_ctx, l1.wv, x_norm);
+
+    // reshape q,k,v to get attention heads
+    // now  Q -> [2048,n_tokens], K and V -> [512, n_tokens]
+    // desired dimensions -> [head_dim, n_head, n_tokens]
+    // q = [64, 32, n_tokens]
+    // k and v = [64, 8, n_tokens]
+    q = ggml_reshape_3d(
+        compute_ctx,
+        q,
+        m.hparams.head_dim,
+        m.hparams.n_head,
+        token_ids.size()
+    );
+
+    k = ggml_reshape_3d(
+        compute_ctx,
+        k,
+        m.hparams.head_dim,
+        m.hparams.n_head_kv,
+        token_ids.size()
+    );
+
+    v = ggml_reshape_3d(
+        compute_ctx,
+        v,
+        m.hparams.head_dim,
+        m.hparams.n_head_kv,
+        token_ids.size()
+    );
+
+    // ROPE: Rotary Position Embedding
+    // with rope location changes the meaning of a token
+    // rope achives this by rotating the vectors
+    std::vector<i32> positions(token_ids.size());
+    for(size_t i = 0; i < positions.size(); i++){
+        positions[i] = static_cast<i32>(i);
+    }
+
+    ggml_tensor* pos = ggml_new_tensor_1d(
+        compute_ctx,
+        GGML_TYPE_I32,
+        positions.size()
+    );
+
+    ggml_tensor* q_rope = apply_rope(compute_ctx, q, pos, m);
+    ggml_tensor* k_rope = apply_rope(compute_ctx, k, pos, m);
+
 
     // create compute graph
     ggml_cgraph* cg = ggml_new_graph(compute_ctx);
-    ggml_build_forward_expand(cg, x_norm);
+
+    ggml_build_forward_expand(cg, q_rope);
+    ggml_build_forward_expand(cg, k_rope);
+    ggml_build_forward_expand(cg, v);
 
     // alocate memory for tensor
     ggml_backend_buffer_t compute_buf = ggml_backend_alloc_ctx_tensors(compute_ctx, be);
@@ -385,6 +466,13 @@ void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<
         0,
         token_ids.size() * sizeof(i32)
     );
+    
+    ggml_backend_tensor_set(
+        pos,
+        positions.data(),
+        0, 
+        positions.size() * sizeof(132)
+    );
 
     // execute graph
     ggml_status status = ggml_backend_graph_compute(be, cg);
@@ -396,6 +484,16 @@ void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<
     }
     
     // write results
+    dump_tensor(q, "l0_q.bin");
+    dump_tensor(k, "l0_k.bin");
+    dump_tensor(v, "l0_v.bin");
+
+    dump_tensor(q_rope, "l0_q_rope.bin");
+    dump_tensor(k_rope, "l0_k_rope.bin");
+
+    dump_tensor(m.rope_freq, "rope_freqs.bin");
+
+
     dump_tensor(x, "embed.bin");
     dump_tensor(x_norm, "l0_attn_norm.bin");
     
@@ -475,6 +573,8 @@ int main(){
     std::vector<i32> token_ids = {15, 42, 71};
 
     forward(compute_ctx, m, be, token_ids);
+
+    print_kv(g);
 
     // free memory 
     ggml_backend_buffer_free(buf);
