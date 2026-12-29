@@ -352,6 +352,8 @@ ggml_tensor* rms_norm(ggml_context* ctx, ggml_tensor* t, ggml_tensor* gamma, flo
 // RoPE
 ggml_tensor* apply_rope(ggml_context* ctx, ggml_tensor* x, ggml_tensor* pos, const model& m){
 
+    // chatgpt suggested this value
+    // TO DO: study why this value
     constexpr int original_ctx = 8192;
 
     return ggml_rope_ext(
@@ -363,7 +365,7 @@ ggml_tensor* apply_rope(ggml_context* ctx, ggml_tensor* x, ggml_tensor* pos, con
         0, // Normal mode [x[2*i], x[2*i+1]]
         original_ctx,
         m.hparams.rope_freq_base,
-        // YaRN related llama 3.2 1b does not uses yarn
+        // rest is YaRN related values,  llama 3.2 1b does not uses yarn
         1.0f,   
         0.0f,
         1.0f,
