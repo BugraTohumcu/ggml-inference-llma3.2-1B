@@ -9,8 +9,12 @@ echo "===== COLD CACHE ====="
 sync
 sudo sh -c 'echo 1 > /proc/sys/vm/drop_caches'
 
-./build/engine
+sudo perf stat \
+    -e task-clock,context-switches,cpu-migrations,page-faults,cycles,instructions,cache-references,cache-misses \
+    -- ./build/engine
 
 echo "===== WARM CACHE ====="
 
-./build/engine
+sudo perf stat \
+    -e task-clock,context-switches,cpu-migrations,page-faults,cycles,instructions,cache-references,cache-misses \
+    -- ./build/engine
