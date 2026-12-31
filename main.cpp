@@ -387,6 +387,7 @@ ggml_tensor* attention_wei(ggml_context* ctx, ggml_tensor* q, ggml_tensor* k, in
     k = ggml_permute(ctx, k, 0, 2, 1, 3);
 
     // Q * K^T
+    // TO DO: ref engine needed k_attn.repeated_interleave() before multiplication but ggml didn't. Study why?
     ggml_tensor* scores = ggml_mul_mat(ctx, k, q);
 
     // 1 / sqrt(d) = scale
@@ -476,9 +477,9 @@ void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<
     ggml_tensor* k_rope = apply_rope(compute_ctx, k, pos, m);
 
     // compute attention wei
-    ggml_tensor* attn_wei = attention_wei(compute_ctx, q, k, m.hparams.head_dim);
+    ggml_tensor* attn_wei = attention_wei(compute_ctx, q_rope, k_rope, m.hparams.head_dim);
 
-    // Attention(Q, K, V) = attn_wei * V
+    // score_aggregation = attn_wei * V
 
 
     // create compute graph
