@@ -64,6 +64,18 @@ vector<float> write_and_read(ggml_backend* be, ggml_tensor* table, vector<float>
     return result;
 }
 
+// write numbers to compare with ref/kv_cache.py
+void dump_numbers(vector<float> numbers, const char* path){
+    FILE* f = fopen(path, "wb");
+    if(!f){
+        fprintf(stderr, "%s -- cannot open %s\n", __func__, path);
+        return;
+    }
+
+    fwrite(numbers.data(), sizeof(float), numbers.size(), f);
+    fclose(f);
+}
+
 // test kv cache without model file
 int main(){
     ggml_backend* be = ggml_backend_cpu_init();
@@ -84,6 +96,7 @@ int main(){
 
     result = write_and_read(be, table, fake_k(3, 1), 3);
     check(result == fake_k(0, 4), "write 1 more, read 4 tokens");
+    dump_numbers(result, "dump/kv_store.bin");
 
     result = write_and_read(be, table, fake_k(0, 1), max_tokens);
     check(result.empty(), "full cache gives error");
