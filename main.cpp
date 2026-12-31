@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <cerrno>
 #include <thread>
+#include <cmath>
 #include <atomic>
 
 #define MiB(s) ((s) << 20)
@@ -375,6 +376,34 @@ ggml_tensor* apply_rope(ggml_context* ctx, ggml_tensor* x, ggml_tensor* pos, con
 
 }
 
+// Attention(Q, K, V) = softmax((Q * K^T) / sqrt(d) + M) * V 
+ggml_tensor* attention_wei(ggml_context* ctx, ggml_tensor* q, ggml_tensor* k, int head_dim){
+
+    // to achive GQA(Grouped Querry Attention) permute the tensors 
+    // current -> [head_dim, n_head, n_tokens]
+    // permute -> [head_dim, n_tokens, n_head]
+
+    q = ggml_permute(ctx, q, 0, 2, 1, 3);
+    k = ggml_permute(ctx, k, 0, 2, 1, 3);
+
+    // Q * K^T
+    ggml_tensor* scores = ggml_mul_mat(ctx, k, q);
+
+    // 1 / sqrt(d) = scale
+    // d = head_dim
+    float scale = 1 / std::sqrt(static_cast<float>(head_dim));
+    
+    // score / sqrt(d) --> score * scale
+    scores = ggml_scale(ctx, scores, scale);
+
+
+    // score + M 
+    // M = causal mask, lower triangular matrix, upper values are -inf
+    scores = ggml_diag_mask_inf(ctx, scores, 0);
+
+    return ggml_soft_max(ctx, scores);
+}
+
 // TO DO: implement forward pass without kv cahce
 // Forward Pass: compute outpus logits form learned weights
 void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<i32>& token_ids){
@@ -395,6 +424,7 @@ void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<
     ggml_tensor* x_norm = rms_norm(compute_ctx, x, l1.attn_norm, m.hparams.rms_norm_eps); 
 
     // Q, K, V projection
+    // AB^T = (BA^T)^T
     ggml_tensor* q = ggml_mul_mat(compute_ctx, l1.wq, x_norm);
     ggml_tensor* k = ggml_mul_mat(compute_ctx, l1.wk, x_norm);
     ggml_tensor* v = ggml_mul_mat(compute_ctx, l1.wv, x_norm);
@@ -428,7 +458,7 @@ void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<
         token_ids.size()
     );
 
-    // ROPE: Rotary Position Embedding
+    // RoPE: Rotary Position Embedding
     // with rope location changes the meaning of a token
     // rope achives this by rotating the vectors
     std::vector<i32> positions(token_ids.size());
@@ -445,12 +475,16 @@ void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<
     ggml_tensor* q_rope = apply_rope(compute_ctx, q, pos, m);
     ggml_tensor* k_rope = apply_rope(compute_ctx, k, pos, m);
 
+    // compute attention wei
+    ggml_tensor* attn_wei = attention_wei(compute_ctx, q, k, m.hparams.head_dim);
+
+    // Attention(Q, K, V) = attn_wei * V
+
 
     // create compute graph
     ggml_cgraph* cg = ggml_new_graph(compute_ctx);
 
-    ggml_build_forward_expand(cg, q_rope);
-    ggml_build_forward_expand(cg, k_rope);
+    ggml_build_forward_expand(cg, attn_wei);
     ggml_build_forward_expand(cg, v);
 
     // alocate memory for tensor
@@ -494,7 +528,7 @@ void forward(ggml_context* compute_ctx, model& m, ggml_backend* be, std::vector<
     dump_tensor(k_rope, "l0_k_rope.bin");
 
     dump_tensor(m.rope_freq, "rope_freqs.bin");
-
+    dump_tensor(attn_wei, "l0_attn_weights.bin");
 
     dump_tensor(x, "embed.bin");
     dump_tensor(x_norm, "l0_attn_norm.bin");
