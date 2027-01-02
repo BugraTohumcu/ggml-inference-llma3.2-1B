@@ -10,3 +10,8 @@ add_executable(engine main.cpp)
 target_link_libraries(engine PRIVATE ggml)
 
 target_include_directories(engine PRIVATE ggml/include)
+
+# KV cache test, does not need the model file
+add_executable(test_kv test_kv.cpp)
+target_link_libraries(test_kv PRIVATE ggml)
+target_compile_features(test_kv PRIVATE cxx_std_20)
